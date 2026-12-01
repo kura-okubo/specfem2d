@@ -416,11 +416,26 @@
 
     subroutine mask_duplicates()
 
+    ! Points on MPI interfaces are gathered once per rank that holds them.
+    ! Keep one copy of each (the one with the smallest gather index) and
+    ! mask the others out of the dump.
+    !
+    ! The previous version handled one coordinate at a time and re-scanned
+    ! the WHOLE gather array (every point of the mesh) for each one: cost
+    ! (number of interface points) x (number of mesh points), which at
+    ! NPROC = 24 on a ~1e7-point mesh stalled the first dump for well over
+    ! 10 minutes with every rank spinning in MPI. Here only the flagged
+    ! interface points are taken out, sorted by (x, z) with a heapsort, and
+    ! the groups of identical coordinates are read off in one pass:
+    ! cost ~ n log n in the number of interface points. The resulting
+    ! mask is the same as before (same grouping by exact coordinate
+    ! equality, same survivor per group).
+
     implicit none
-    integer :: ii,jj
-    integer :: nduplicate
-    integer, dimension(:), allocatable :: duplicate_index, duplicate_index_pack
-    logical, dimension(:), allocatable :: duplicate_index_mask
+    integer :: jj, nd, ngroup, jstart, jend, keep
+    integer :: l, ir, i, j, itmp
+    integer, dimension(:), allocatable :: idx
+    logical :: lt
 
     ! This variable is only generated once
     allocate(mask_duplicate(size(dump_gather,2)))
@@ -428,44 +443,81 @@
     ! Initialise all elements to be included. Duplicate elements will later be set to false.
     mask_duplicate(:) = .true.
 
+    nd = count(dump_duplicate_gather)
     ! Nothing to do then
-    if (count(dump_duplicate_gather) == 0) return
+    if (nd == 0) return
 
-    ! Counter for duplicate removal cycles.
-    ii = 0
-    do while (count(dump_duplicate_gather) > 0)
-      ii = ii + 1
-      ! Indices of duplicates in gather array
-      allocate(duplicate_index(count(dump_duplicate_gather)))
-      ! Mask vector for duplicates indices
-      allocate(duplicate_index_mask(count(dump_duplicate_gather)))
+    ! Gather indices of the points flagged as lying on an interface (ascending)
+    allocate(idx(nd))
+    idx = pack([(jj, jj=1, size(dump_gather, 2))], dump_duplicate_gather)
 
-      ! Might be inefficient to reform the entire index array every time, but avoids storage.
-      duplicate_index = pack([(jj, jj=1, size(dump_gather, 2))], dump_duplicate_gather)
-      ! Search for duplicates of first entry still marked as duplicates.
-      duplicate_index_mask = dump_gather(1,duplicate_index(1)) == dump_gather(1,duplicate_index) .and. &
-                             dump_gather(2,duplicate_index(1)) == dump_gather(2,duplicate_index)
-      nduplicate = count(duplicate_index_mask)
+    ! Heapsort idx by (x, z) of the points it points to (Numerical Recipes 'hpsort')
+    if (nd > 1) then
+      l = nd / 2 + 1
+      ir = nd
+      do
+        if (l > 1) then
+          l = l - 1
+          itmp = idx(l)
+        else
+          itmp = idx(ir)
+          idx(ir) = idx(1)
+          ir = ir - 1
+          if (ir == 1) then
+            idx(1) = itmp
+            exit
+          endif
+        endif
+        i = l
+        j = l + l
+        do while (j <= ir)
+          if (j < ir) then
+            ! is key(idx(j)) < key(idx(j+1)) ?
+            lt = dump_gather(1,idx(j)) < dump_gather(1,idx(j+1))
+            if (.not. lt .and. dump_gather(1,idx(j)) == dump_gather(1,idx(j+1))) &
+              lt = dump_gather(2,idx(j)) < dump_gather(2,idx(j+1))
+            if (lt) j = j + 1
+          endif
+          ! is key(itmp) < key(idx(j)) ?
+          lt = dump_gather(1,itmp) < dump_gather(1,idx(j))
+          if (.not. lt .and. dump_gather(1,itmp) == dump_gather(1,idx(j))) &
+            lt = dump_gather(2,itmp) < dump_gather(2,idx(j))
+          if (lt) then
+            idx(i) = idx(j)
+            i = j
+            j = j + j
+          else
+            j = ir + 1
+          endif
+        enddo
+        idx(i) = itmp
+      enddo
+    endif
 
-      ! The reduced (masked) duplicate indices (i.e. excluding the first duplicate that is being searched for)
-      allocate(duplicate_index_pack(nduplicate))
-      ! Indices of duplicates set
-      duplicate_index_pack = pack(duplicate_index, duplicate_index_mask)
-      ! Set these entries as being handled
-      dump_duplicate_gather(duplicate_index_pack) = .false.
-      ! The current duplicated handled is first entry, so mask this for writing to file.
-      mask_duplicate(duplicate_index_pack(1)) = .true.
-      ! Remove the rest from writing
-      mask_duplicate(duplicate_index_pack(2:nduplicate)) = .false.
-
-      ! Finally deallocate for generation of new indices in next cycle
-      deallocate(duplicate_index)
-      deallocate(duplicate_index_mask)
-      deallocate(duplicate_index_pack)
-
-      ! Final print out message
-      if (count(dump_duplicate_gather) == 0) print *, ' Number of duplicates found: ', ii
+    ! Walk the sorted list: each run of identical (x, z) is one physical point.
+    ! Keep its smallest gather index, mask out the rest.
+    ngroup = 0
+    jstart = 1
+    do while (jstart <= nd)
+      jend = jstart
+      do while (jend < nd)
+        if (dump_gather(1,idx(jend+1)) /= dump_gather(1,idx(jstart)) .or. &
+            dump_gather(2,idx(jend+1)) /= dump_gather(2,idx(jstart))) exit
+        jend = jend + 1
+      enddo
+      ngroup = ngroup + 1
+      keep = minval(idx(jstart:jend))
+      mask_duplicate(idx(jstart:jend)) = .false.
+      mask_duplicate(keep) = .true.
+      jstart = jend + 1
     enddo
+
+    ! All flagged points handled (the caller deallocates this array next)
+    dump_duplicate_gather(:) = .false.
+    deallocate(idx)
+
+    ! Final print out message (same count as the previous version printed)
+    print *, ' Number of duplicates found: ', ngroup
 
     end subroutine mask_duplicates
 #endif
