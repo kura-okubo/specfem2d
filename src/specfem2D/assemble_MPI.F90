@@ -211,6 +211,15 @@
 
     enddo
 
+    ! waits for the sends to complete before returning: buffer_send_faces_scalar
+    ! is a local (stack) array and goes out of scope at return, so an
+    ! unfinished MPI_Isend could otherwise ship whatever later overwrites that
+    ! memory -- corrupting the assembled mass matrix on MPI interface points
+    ! (errors proportional to the field, depending on NPROC, build and timing)
+    do iinterface = 1, ninterface
+      call wait_req(msg_send_requests(iinterface))
+    enddo
+
   endif ! NPROC > 1
 
   end subroutine assemble_MPI_scalar
