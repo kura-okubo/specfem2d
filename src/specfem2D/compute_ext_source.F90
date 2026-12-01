@@ -95,203 +95,86 @@
   end subroutine read_ext_source_num
 
   !========================================================================
-
   subroutine add_ext_source(accel_elastic)
 
-  ! inject the "source" from external source files
-  use constants, only: CUSTOM_REAL, IMAIN, NDIM, EXT_SOURCE_NUM_MAX, EXT_SOURCE_TRACE_MAX, &
-                      NGLLX,NGLLZ
-  use specfem_par, only: nglob, P_SV, it, ibool, NSTEP, deltat, nspec,&
-                    nspec_inner_elastic,nspec_outer_elastic,phase_ispec_inner_elastic, &
-                    glob2loc_table
+  ! Overwrites the acceleration on the GLL points of the coupling elements with the
+  ! external source. A point shared by several coupling elements gets their average,
+  ! also when those elements sit on different MPI ranks: each rank sums the values
+  ! and the counts of its own coupling elements, both sums are assembled across the
+  ! MPI interfaces, and only then divided. A rank that shares such a point but holds
+  ! none of its coupling elements thus gets the same value as its neighbours.
 
+  use constants, only: CUSTOM_REAL, IMAIN, NDIM, EXT_SOURCE_NUM_MAX, NGLLX, NGLLZ
+  use specfem_par, only: nglob, P_SV, it, ibool, NSTEP, nspec, glob2loc_table, &
+                         NPROC, ninterface_elastic
   use shared_parameters, only: iele, extsource, number_of_extsource
 
   implicit none
 
-  ! local parameters
-  integer :: i, j, k, iglob, eleid, length_of_timeseries
-  real(kind=CUSTOM_REAL), dimension(NDIM,nglob),intent(inout) :: accel_elastic
-  integer, dimension(2,number_of_extsource*NGLLZ*NGLLX) :: iglob_add_accel_smooth_idlist
-  integer :: iadd, ioverlap
-  logical :: is_iglob_overlap
-  double precision :: t0
+  real(kind=CUSTOM_REAL), dimension(NDIM,nglob), intent(inout) :: accel_elastic
 
-  !double precision :: dummy
-  ! non blocking MPI
-  ! iphase: iphase = 1 is for computing outer elements (on MPI interface),
-  !         iphase = 2 is for computing inner elements
-  !integer :: iphase
-  integer :: iphase, num_elements
-  integer, allocatable, dimension(:) :: iphase_elelist
-  integer :: ispec_p, num_modified_ele
-  logical :: is_ispec_in
-  integer :: loc_rank, loc_eleid
-  !double precision :: cx, cz
-  ! integer, dimension(num_iglob_interface) :: buffer_iglob
-  ! double precision, dimension(num_iglob_interface, 2) :: buffer_accel
+  ! coupling elements held by this rank: index in iele/extsource, and local ispec
+  integer, save :: nlocal = 0
+  integer, dimension(:), allocatable, save :: local_eleid, local_ispec
+  real(kind=CUSTOM_REAL), dimension(:,:), allocatable, save :: sum_accel, count_accel
+  integer :: eleid, ispec, i, j, k, iglob
 
-  !write(IMAIN,*) "test 1"
-
-  ! Initialized full extsource array
-  if (it == 1) then
+  ! first call: read this rank's external sources and list its coupling elements
+  if (.not. allocated(sum_accel)) then
     allocate(extsource(2,NSTEP,EXT_SOURCE_NUM_MAX))
     extsource(:,:,:) = 0._CUSTOM_REAL
-  endif
-
-
-  t0 = ((NSTEP-1)/2.0_CUSTOM_REAL) * deltat
-  length_of_timeseries = size(extsource(1,:,1))
-
-  !timeval = (it-1) * deltat
-  iadd = 0
-  ioverlap = 0
-
-  num_modified_ele = 0
-
-  if (it == 1) then
-    !1. setup table for global id to MPI local id
     call setup_glob2loctable()
-    !2. setup table for MPI interface igrob
-#ifdef WITH_MPI
-    call setup_iglob_interface()
-#endif
-  endif
 
-  do iphase = 1, 2
-
-    ! choses inner/outer elements
-    if (iphase == 1) then
-      num_elements = nspec_outer_elastic
-    else
-      num_elements = nspec_inner_elastic
-    endif
-
-    allocate(iphase_elelist(num_elements))
-
-    ! make list of outer/inner elements
-    do ispec_p = 1,num_elements
-      iphase_elelist(ispec_p) = phase_ispec_inner_elastic(ispec_p,iphase)
-    enddo
-
+    allocate(local_eleid(number_of_extsource), local_ispec(number_of_extsource))
+    nlocal = 0
     do eleid = 1, number_of_extsource
-
-      is_ispec_in = .false.
-
-      do i = 1, nspec
-        if (glob2loc_table(i, 1) == iele(eleid)) then
-          loc_rank = glob2loc_table(i, 2)
-          loc_eleid = glob2loc_table(i, 3)
-          ! check if this local element is inner or outer
-          do ispec_p = 1,num_elements
-            if (iphase_elelist(ispec_p) == loc_eleid) then
-              is_ispec_in = .true.
-              num_modified_ele = num_modified_ele + 1
-              if (it == 1) then
-                call read_ext_source(extsource, eleid, iele(eleid))
-                write(IMAIN, *) "EXT", iele(eleid), ".dat is read."
-              endif
-              exit
-            endif
-          enddo
+      do k = 1, nspec
+        if (glob2loc_table(k,1) == iele(eleid)) then
+          nlocal = nlocal + 1
+          local_eleid(nlocal) = eleid
+          local_ispec(nlocal) = glob2loc_table(k,3)
+          call read_ext_source(extsource, eleid, iele(eleid))
+          write(IMAIN,*) "EXT", iele(eleid), ".dat is read."
+          exit
         endif
       enddo
-
-      if (is_ispec_in) then
-        if (P_SV) then
-          ! P-SV calculation
-          do j = 1,NGLLZ
-            do i = 1,NGLLX
-              iglob = ibool(i,j,loc_eleid)
-              ! find if the acceleration is already added to the iglob
-              ! this process is essentially only needed for once in the beginning, but
-              ! due to the readablility and not so efficient even if implementing subroutine
-              ! for the initialization of iglob_add_accel_smooth_idlist, we find it every time step.
-              ! iglob_add_accel_smooth_idlist (1,:) = iglob id
-              ! iglob_add_accel_smooth_idlist (2,:) = number of adding acceleration at the iglob
-              !write(IMAIN,*) "test 3", myrank
-              is_iglob_overlap = .false.
-
-              do k = 1, iadd
-                  !write(IMAIN,*) "test 2.1", myrank, iele(eleid)
-                  if (iglob_add_accel_smooth_idlist(1, k) .eq. iglob) then
-                      is_iglob_overlap = .true.
-                      iglob_add_accel_smooth_idlist(2, k) = iglob_add_accel_smooth_idlist(2, k) + 1
-                      !write(IMAIN,*) "test 2.3", myrank
-                      exit
-                  endif
-                  !write(IMAIN,*) "test 2.2", myrank
-              end do
-
-              if (.not. is_iglob_overlap) then
-                ! this iglob is first time to add
-
-                accel_elastic(1,iglob) = extsource(1,it,eleid)
-                accel_elastic(2,iglob) = extsource(2,it,eleid)
-                iadd = iadd + 1
-                iglob_add_accel_smooth_idlist(1, iadd) = iglob
-                iglob_add_accel_smooth_idlist(2, iadd) = 1
-
-              else
-                ! this iglob already has value: it will be averaged
-                accel_elastic(1,iglob) = accel_elastic(1,iglob) + extsource(1,it,eleid)
-                accel_elastic(2,iglob) = accel_elastic(2,iglob) + extsource(2,it,eleid)
-              endif ! if the iglob overlap in a single MPI domain
-            enddo ! do loop all gll point on an element
-          enddo ! do loop all gll point on an element
-        else
-          ! SH (membrane) calculation
-          do j = 1,NGLLZ
-            do i = 1,NGLLX
-              iglob = ibool(i,j,loc_eleid)
-              is_iglob_overlap = .false.
-
-              do k = 1, iadd
-                  if (iglob_add_accel_smooth_idlist(1, k) .eq. iglob) then
-                      is_iglob_overlap = .true.
-                      iglob_add_accel_smooth_idlist(2, k) = iglob_add_accel_smooth_idlist(2, k) + 1
-                      exit
-                  endif
-              end do
-
-              if (.not. is_iglob_overlap) then
-                ! this iglob is first time to add
-                accel_elastic(1,iglob) = extsource(1,it,eleid)
-                iadd = iadd + 1
-                iglob_add_accel_smooth_idlist(1, iadd) = iglob
-                iglob_add_accel_smooth_idlist(2, iadd) = 1
-
-              else
-                ! this iglob already has value: it will be averaged
-                accel_elastic(1,iglob) = accel_elastic(1,iglob) + extsource(1,it,eleid)
-              endif
-            enddo
-          enddo
-        endif
-      endif
     enddo
 
-    ! take an average based on the number of adding acceleration
-    do  k = 1,iadd
-      if (P_SV) then
-        accel_elastic(1,iglob_add_accel_smooth_idlist(1, k)) = &
-        accel_elastic(1,iglob_add_accel_smooth_idlist(1, k))/dble(iglob_add_accel_smooth_idlist(2, k))
-        accel_elastic(2,iglob_add_accel_smooth_idlist(1, k)) = &
-        accel_elastic(2,iglob_add_accel_smooth_idlist(1, k))/dble(iglob_add_accel_smooth_idlist(2, k))
-      else
-        accel_elastic(1,iglob_add_accel_smooth_idlist(1, k)) = &
-        accel_elastic(1,iglob_add_accel_smooth_idlist(1, k))/dble(iglob_add_accel_smooth_idlist(2, k))
-      endif
+    allocate(sum_accel(NDIM,nglob), count_accel(NDIM,nglob))
+  endif
+
+  ! sum and count over this rank's coupling elements
+  sum_accel(:,:) = 0._CUSTOM_REAL
+  count_accel(:,:) = 0._CUSTOM_REAL
+  do k = 1, nlocal
+    eleid = local_eleid(k)
+    ispec = local_ispec(k)
+    do j = 1, NGLLZ
+      do i = 1, NGLLX
+        iglob = ibool(i,j,ispec)
+        sum_accel(1,iglob) = sum_accel(1,iglob) + real(extsource(1,it,eleid), kind=CUSTOM_REAL)
+        sum_accel(2,iglob) = sum_accel(2,iglob) + real(extsource(2,it,eleid), kind=CUSTOM_REAL)
+        count_accel(:,iglob) = count_accel(:,iglob) + 1._CUSTOM_REAL
+      enddo
     enddo
+  enddo
 
-    deallocate(iphase_elelist)
-
-  enddo ! end do iphase
-
-  ! smooth between MPI domain
+  ! add the neighbours' sums and counts on the shared points
+  ! (every rank must make these calls, also one with no coupling element)
 #ifdef WITH_MPI
-  call smooth_MPI_interface(accel_elastic)
+  if (NPROC > 1 .and. ninterface_elastic > 0) then
+    call assemble_MPI_vector_el_blocking(sum_accel)
+    call assemble_MPI_vector_el_blocking(count_accel)
+  endif
 #endif
+
+  ! overwrite with the average
+  do iglob = 1, nglob
+    if (count_accel(1,iglob) > 0._CUSTOM_REAL) then
+      accel_elastic(1,iglob) = sum_accel(1,iglob) / count_accel(1,iglob)
+      if (P_SV) accel_elastic(2,iglob) = sum_accel(2,iglob) / count_accel(2,iglob)
+    endif
+  enddo
 
   end subroutine add_ext_source
 
@@ -331,8 +214,10 @@
         if (tid == 1) t1 = t_temp
         if (tid == 2) t2 = t_temp
 
-        extsource(1, tid, extsource_eleid) = ax_temp
-        extsource(2, tid, extsource_eleid) = az_temp
+        if (tid <= NSTEP) then
+          extsource(1, tid, extsource_eleid) = ax_temp
+          extsource(2, tid, extsource_eleid) = az_temp
+        endif
       endif
     enddo
 
